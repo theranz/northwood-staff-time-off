@@ -16,7 +16,11 @@
       "database_id": "294e53eb-2992-4975-81da-8acbe9585b1a"
     }
   ],
+  // Staff sign in once on the Staff Hub with their Northwood Tasks account (single sign-in).
+  // ACCOUNTS is staff-tasks' Accounts entrypoint, reachable only through this binding.
+  "services": [{ "binding": "ACCOUNTS", "service": "staff-tasks", "entrypoint": "Accounts" }],
   "vars": {
+    "HUB_URL": "https://hub.northwoodbaptist.com",
     // People who can approve requests and edit the staff list.
     "ADMIN_EMAILS": "randy@northwoodbaptist.com,tommy@northwoodbaptist.com"
   }
