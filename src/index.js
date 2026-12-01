@@ -1,6 +1,9 @@
 // Northwood Staff Time Off — API for the time-off page.
-// Each staff member signs in with their email and their own password.
-// Passwords are stored only as salted PBKDF2 hashes; sessions are random tokens in an HttpOnly cookie.
+// Staff sign in once on the Staff Hub (hub.northwoodbaptist.com) with their Northwood Tasks email and
+// password. This site gets a one-time code from the hub, trades it for a session over the ACCOUNTS
+// service binding (staff-tasks' Accounts entrypoint, not public) and matches the person to the staff
+// list here by email. Signing out anywhere signs out everywhere. (The old per-site passwords are no
+// longer used; their columns are left in the database.)
 // The page itself (public/index.html) is served as a static asset.
 
 const TYPES = ["vacation", "medical", "bereavement", "floating", "other"];
@@ -10,7 +13,8 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const SESSION_DAYS = 30;
 const MAX_FAILS = 5;
 const LOCK_MINUTES = 15;
-const COOKIE = "nw_session";
+const COOKIE = "nw_session"; // old per-site sign-in, cleared on sign-out
+const HUB_COOKIE = "nb";
 
 // Which days count against time off, by staff classification (0 = Sunday ... 6 = Saturday).
 // Class 1–3 (pastoral, full- and part-time): Sunday–Thursday. Fridays and Saturdays never count.
@@ -137,49 +141,54 @@ const sessionCookie = (token, maxAge) =>
   `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
 
 async function whoIsThis(request, env) {
-  const token = readCookie(request, COOKIE);
-  if (!token || !/^[0-9a-f]{64}$/.test(token)) return null;
-  const row = await env.DB.prepare(
-    "SELECT s.* FROM sessions x JOIN staff s ON s.id = x.staff_id WHERE x.token_hash = ? AND x.expires_at > ? AND s.active = 1"
-  ).bind(await sha256(token), new Date().toISOString()).first();
-  if (!row) return null;
-  const email = (row.email || "").toLowerCase();
+  const token = decodeURIComponent(readCookie(request, HUB_COOKIE));
+  if (!token) return null;
+  const user = await env.ACCOUNTS.who(token);
+  if (!user) return null;
+  const email = (user.email || "").toLowerCase();
+  const row = await env.DB.prepare("SELECT * FROM staff WHERE lower(email) = ? AND active = 1").bind(email).first();
+  if (!row) return { email, notOnList: true };
   const admins = (env.ADMIN_EMAILS || "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
-  return { email, isAdmin: admins.includes(email), staff: row, tokenHash: await sha256(token) };
+  return { email, isAdmin: admins.includes(email), staff: { ...row, must_change: 0 }, tokenHash: "" };
+}
+
+const hubCookie = (token, maxAge) =>
+  `${HUB_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
+const redirect = (location, cookies = []) => {
+  const headers = new Headers({ location });
+  for (const c of cookies) headers.append("set-cookie", c);
+  return new Response(null, { status: 302, headers });
+};
+
+// Single sign-in through the Staff Hub.
+async function handleSso(request, env, step) {
+  const url = new URL(request.url);
+  if (step === "start") {
+    const dest = new URL("/sso", env.HUB_URL);
+    dest.searchParams.set("app", "timeoff");
+    return redirect(dest.toString());
+  }
+  if (step === "callback") {
+    const got = await env.ACCOUNTS.redeemCode(url.searchParams.get("code") || "", "timeoff");
+    if (!got) return new Response("Sign-in did not go through. Please open Time Off from the Staff Hub again.", { status: 400 });
+    const maxAge = Math.max(60, Math.floor((got.expiresAt - Date.now()) / 1000));
+    return redirect("/", [hubCookie(got.token, maxAge)]);
+  }
+  return null;
 }
 
 async function handleAuth(request, env, action) {
   const body = (await (async () => { try { return await request.json(); } catch (e) { return null; } })()) || {};
   if (action === "login") {
-    const email = String(body.email || "").trim().toLowerCase();
-    const password = String(body.password || "");
-    const generic = "That email and password don't match. Check them and try again.";
-    if (!email || !password) return fail("Enter your email and password.");
-    const s = await env.DB.prepare("SELECT * FROM staff WHERE lower(email) = ? AND active = 1").bind(email).first();
-    if (!s) return fail(generic, 401);
-    if (s.locked_until && s.locked_until > new Date().toISOString())
-      return fail(`Too many tries. Wait ${LOCK_MINUTES} minutes, or ask Pastor Randy to reset your password.`, 429);
-    if (!s.pw_hash) return fail("Your password hasn't been set up yet. Ask Pastor Randy for a starting password.", 401);
-    const ok = sameString(await hashPassword(password, s.pw_salt), s.pw_hash);
-    if (!ok) {
-      const fails = (s.failed_logins || 0) + 1;
-      const lock = fails >= MAX_FAILS ? new Date(Date.now() + LOCK_MINUTES * 60000).toISOString() : null;
-      await env.DB.prepare("UPDATE staff SET failed_logins = ?, locked_until = ? WHERE id = ?").bind(lock ? 0 : fails, lock, s.id).run();
-      return fail(generic, 401);
-    }
-    const token = randomHex(32);
-    const expires = new Date(Date.now() + SESSION_DAYS * 86400000).toISOString();
-    await env.DB.batch([
-      env.DB.prepare("UPDATE staff SET failed_logins = 0, locked_until = NULL WHERE id = ?").bind(s.id),
-      env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(new Date().toISOString()),
-      env.DB.prepare("INSERT INTO sessions (token_hash, staff_id, expires_at) VALUES (?,?,?)").bind(await sha256(token), s.id, expires),
-    ]);
-    return json({ ok: true, mustChange: !!s.must_change }, 200, { "set-cookie": sessionCookie(token, SESSION_DAYS * 86400) });
+    return fail("Sign in on the Staff Hub: hub.northwoodbaptist.com", 410);
   }
   if (action === "logout") {
-    const token = readCookie(request, COOKIE);
-    if (token) await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sha256(token)).run();
-    return json({ ok: true }, 200, { "set-cookie": sessionCookie("", 0) });
+    const token = decodeURIComponent(readCookie(request, HUB_COOKIE));
+    if (token) await env.ACCOUNTS.signOut(token);
+    const headers = new Headers({ "content-type": "application/json" });
+    headers.append("set-cookie", hubCookie("", 0));
+    headers.append("set-cookie", sessionCookie("", 0));
+    return new Response(JSON.stringify({ ok: true, hub: env.HUB_URL }), { status: 200, headers });
   }
   return null;
 }
@@ -227,8 +236,17 @@ export default {
         if (res) return res;
       }
 
+      if (resource === "sso" && method === "GET") {
+        const res = await handleSso(request, env, id);
+        if (res) return res;
+      }
+
       const me = await whoIsThis(request, env);
       if (!me) return fail("Please sign in.", 401);
+      if (me.notOnList)
+        return fail(`Your Northwood account (${me.email}) isn't on the Time Off staff list yet. Ask Pastor Randy to add that email in the Staff tab.`, 403);
+      if (resource === "password" || (resource === "staff" && parts[2] === "password"))
+        return fail("Passwords are now set in Northwood Tasks, the same one used for the Staff Hub.", 410);
 
       // ---- who am I
       if (resource === "me" && method === "GET") {
