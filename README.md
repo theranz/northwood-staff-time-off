@@ -6,7 +6,7 @@ A simple page where Northwood Baptist Church staff request vacation, medical and
 
 - **Cloudflare Worker** (`src/index.js`) serves the page and a small API.
 - **Cloudflare D1** database `northwood-staff-time-off` stores the staff list and requests.
-- **Sign-in** is built in: each person uses their church email and their own password. Pastors set a starting password in the Staff tab; the person picks their own the first time they sign in. Five wrong tries locks an account for 15 minutes.
+- **Sign-in** goes through the Staff Hub (https://hub.northwoodbaptist.com). Staff sign in once there with their Northwood Tasks email and password, and this site picks it up automatically. A person's email in the Staff tab must match their Tasks email. Passwords are set in Northwood Tasks, not here. Signing out here signs out of the hub and the other Northwood sites too.
 - The page itself is `public/index.html`.
 
 ## Who can do what
